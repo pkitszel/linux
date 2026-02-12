@@ -421,6 +421,17 @@ devlink_resource_size_params_init(struct devlink_resource_size_params *size_para
 
 typedef u64 devlink_resource_occ_get_t(void *priv);
 
+/**
+ * struct devlink_resource_ops - callbacks of a runtime resource
+ * @size_get: report the current size
+ * @size_set: apply a new size, which fits the size parameters of
+ *	      the resource, or fail with nothing changed
+ */
+struct devlink_resource_ops {
+	u64 (*size_get)(void *priv);
+	int (*size_set)(void *priv, u64 size, struct netlink_ext_ack *extack);
+};
+
 #define DEVLINK_RESOURCE_ID_PARENT_TOP 0
 
 #define DEVLINK_RESOURCE_GENERIC_NAME_PORTS "physical_ports"
@@ -1959,6 +1970,14 @@ void devl_resource_occ_get_register(struct devlink *devlink,
 				    void *occ_get_priv);
 void devl_resource_occ_get_unregister(struct devlink *devlink,
 				      u64 resource_id);
+void devl_resource_runtime_register(struct devlink *devlink, u64 resource_id,
+				    const struct devlink_resource_ops *ops,
+				    void *priv);
+void
+devl_port_resource_runtime_register(struct devlink_port *devlink_port,
+				    u64 resource_id,
+				    const struct devlink_resource_ops *ops,
+				    void *priv);
 int devl_params_register(struct devlink *devlink,
 			 const struct devlink_param *params,
 			 size_t params_count);

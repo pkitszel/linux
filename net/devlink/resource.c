@@ -20,6 +20,9 @@
  * @resource_list: list of child resources
  * @occ_get: occupancy getter callback
  * @occ_get_priv: occupancy getter callback priv
+ * @cmode: configuration mode, when a new size takes effect
+ * @ops: callbacks of a runtime resource
+ * @priv: priv of @ops
  */
 struct devlink_resource {
 	const char *name;
@@ -33,6 +36,9 @@ struct devlink_resource {
 	struct list_head resource_list;
 	devlink_resource_occ_get_t *occ_get;
 	void *occ_get_priv;
+	enum devlink_param_cmode cmode;
+	const struct devlink_resource_ops *ops;
+	void *priv;
 };
 
 static struct devlink_resource *
@@ -117,8 +123,11 @@ devlink_resource_validate_size(struct devlink_resource *resource, u64 size,
 
 int devlink_nl_resource_set_doit(struct sk_buff *skb, struct genl_info *info)
 {
-	struct devlink *devlink = devlink_nl_ctx(info)->devlink;
+	struct devlink_nl_ctx *ctx = devlink_nl_ctx(info);
+	struct devlink *devlink = ctx->devlink;
+	struct devlink_port *devlink_port;
 	struct devlink_resource *resource;
+	struct list_head *resource_list;
 	u64 resource_id;
 	u64 size;
 	int err;
@@ -128,14 +137,30 @@ int devlink_nl_resource_set_doit(struct sk_buff *skb, struct genl_info *info)
 		return -EINVAL;
 	resource_id = nla_get_u64(info->attrs[DEVLINK_ATTR_RESOURCE_ID]);
 
-	resource = devlink_resource_find(devlink, NULL, resource_id);
+	devlink_port = ctx->devlink_port;
+	if (info->attrs[DEVLINK_ATTR_PORT_INDEX] && !devlink_port)
+		return -ENODEV;
+
+	resource_list = devlink_port ?
+		&devlink_port->resource_list : &devlink->resource_list;
+	resource = __devlink_resource_find(resource_list, NULL, resource_id);
 	if (!resource)
 		return -EINVAL;
+
+	if (devlink_port && resource->cmode != DEVLINK_PARAM_CMODE_RUNTIME) {
+		NL_SET_ERR_MSG(info->extack,
+			       "Only runtime port resources can be set");
+		return -EOPNOTSUPP;
+	}
 
 	size = nla_get_u64(info->attrs[DEVLINK_ATTR_RESOURCE_SIZE]);
 	err = devlink_resource_validate_size(resource, size, info->extack);
 	if (err)
 		return err;
+
+	if (resource->cmode == DEVLINK_PARAM_CMODE_RUNTIME)
+		return resource->ops->size_set(resource->priv, size,
+					       info->extack);
 
 	resource->size_new = size;
 	devlink_resource_validate_children(resource);
@@ -171,8 +196,15 @@ static int devlink_resource_occ_put(struct devlink_resource *resource,
 				  resource->occ_get(resource->occ_get_priv));
 }
 
+static u64 devlink_resource_size(struct devlink_resource *resource)
+{
+	if (resource->cmode == DEVLINK_PARAM_CMODE_RUNTIME)
+		return resource->ops->size_get(resource->priv);
+	return resource->size;
+}
+
 static int devlink_resource_put(struct devlink *devlink, struct sk_buff *skb,
-				struct devlink_resource *resource)
+				struct devlink_resource *resource, bool port)
 {
 	struct devlink_resource *child_resource;
 	struct nlattr *child_resource_attr;
@@ -183,8 +215,13 @@ static int devlink_resource_put(struct devlink *devlink, struct sk_buff *skb,
 		return -EMSGSIZE;
 
 	if (nla_put_string(skb, DEVLINK_ATTR_RESOURCE_NAME, resource->name) ||
-	    devlink_nl_put_u64(skb, DEVLINK_ATTR_RESOURCE_SIZE, resource->size) ||
+	    devlink_nl_put_u64(skb, DEVLINK_ATTR_RESOURCE_SIZE,
+			       devlink_resource_size(resource)) ||
 	    devlink_nl_put_u64(skb, DEVLINK_ATTR_RESOURCE_ID, resource->id))
+		goto nla_put_failure;
+	/* only runtime port resources can be set */
+	if ((!port || resource->cmode == DEVLINK_PARAM_CMODE_RUNTIME) &&
+	    nla_put_u8(skb, DEVLINK_ATTR_RESOURCE_CMODE, resource->cmode))
 		goto nla_put_failure;
 	if (resource->size != resource->size_new &&
 	    devlink_nl_put_u64(skb, DEVLINK_ATTR_RESOURCE_SIZE_NEW,
@@ -207,7 +244,7 @@ static int devlink_resource_put(struct devlink *devlink, struct sk_buff *skb,
 		goto nla_put_failure;
 
 	list_for_each_entry(child_resource, &resource->resource_list, list) {
-		if (devlink_resource_put(devlink, skb, child_resource))
+		if (devlink_resource_put(devlink, skb, child_resource, port))
 			goto resource_put_failure;
 	}
 
@@ -226,7 +263,7 @@ nla_put_failure:
 static int devlink_resource_list_fill(struct sk_buff *skb,
 				      struct devlink *devlink,
 				      struct list_head *resource_list_head,
-				      int *idx)
+				      int *idx, bool port)
 {
 	struct devlink_resource *resource;
 	int i = 0;
@@ -237,7 +274,7 @@ static int devlink_resource_list_fill(struct sk_buff *skb,
 			i++;
 			continue;
 		}
-		err = devlink_resource_put(devlink, skb, resource);
+		err = devlink_resource_put(devlink, skb, resource, port);
 		if (err) {
 			*idx = i;
 			return err;
@@ -295,7 +332,8 @@ start_again:
 	incomplete = false;
 	i = 0;
 	list_for_each_entry_from(resource, resource_list, list) {
-		err = devlink_resource_put(devlink, skb, resource);
+		err = devlink_resource_put(devlink, skb, resource,
+					   devlink_port);
 		if (err) {
 			if (!i)
 				goto err_resource_put;
@@ -378,7 +416,8 @@ devlink_resource_dump_fill_one(struct sk_buff *skb, struct devlink *devlink,
 	if (!resources_attr)
 		goto nla_put_failure;
 
-	err = devlink_resource_list_fill(skb, devlink, resource_list, idx);
+	err = devlink_resource_list_fill(skb, devlink, resource_list, idx,
+					 devlink_port);
 	if (err) {
 		if (*idx == start_idx)
 			goto resource_list_cancel;
@@ -514,6 +553,11 @@ __devl_resource_register(struct devlink *devlink,
 							  NULL,
 							  parent_resource_id);
 		if (parent_resource) {
+			if (WARN_ON(parent_resource->cmode ==
+				    DEVLINK_PARAM_CMODE_RUNTIME)) {
+				kfree(resource);
+				return -EINVAL;
+			}
 			resource_list = &parent_resource->resource_list;
 			resource->parent = parent_resource;
 		} else {
@@ -527,6 +571,7 @@ __devl_resource_register(struct devlink *devlink,
 	resource->size_new = resource_size;
 	resource->id = resource_id;
 	resource->size_valid = true;
+	resource->cmode = DEVLINK_PARAM_CMODE_DRIVERINIT;
 	memcpy(&resource->size_params, params, sizeof(resource->size_params));
 	INIT_LIST_HEAD(&resource->resource_list);
 	list_add_tail(&resource->list, resource_list);
@@ -622,6 +667,8 @@ EXPORT_SYMBOL_GPL(devlink_resources_unregister);
  * @devlink: devlink
  * @resource_id: the requested resource id
  * @p_resource_size: ptr to update
+ *
+ * For a runtime resource, just get the size from its size_get() callback.
  */
 int devl_resource_size_get(struct devlink *devlink,
 			   u64 resource_id,
@@ -634,6 +681,10 @@ int devl_resource_size_get(struct devlink *devlink,
 	resource = devlink_resource_find(devlink, NULL, resource_id);
 	if (!resource)
 		return -EINVAL;
+	if (resource->cmode == DEVLINK_PARAM_CMODE_RUNTIME) {
+		*p_resource_size = resource->ops->size_get(resource->priv);
+		return 0;
+	}
 	*p_resource_size = resource->size_new;
 	resource->size = resource->size_new;
 	return 0;
@@ -689,6 +740,75 @@ void devl_resource_occ_get_unregister(struct devlink *devlink,
 	resource->occ_get_priv = NULL;
 }
 EXPORT_SYMBOL_GPL(devl_resource_occ_get_unregister);
+
+static void
+__devl_resource_runtime_register(struct devlink *devlink,
+				 struct list_head *resource_list_head,
+				 u64 resource_id,
+				 const struct devlink_resource_ops *ops,
+				 void *priv)
+{
+	struct devlink_resource *resource;
+
+	lockdep_assert_held(&devlink->lock);
+
+	resource = __devlink_resource_find(resource_list_head, NULL, resource_id);
+	if (WARN_ON(!resource || !ops || !ops->size_get || !ops->size_set))
+		return;
+	if (WARN_ON(resource->parent || !list_empty(&resource->resource_list)))
+		return;
+	WARN_ON(resource->cmode == DEVLINK_PARAM_CMODE_RUNTIME);
+
+	resource->cmode = DEVLINK_PARAM_CMODE_RUNTIME;
+	resource->ops = ops;
+	resource->priv = priv;
+}
+
+/**
+ * devl_resource_runtime_register - make the resource size runtime configurable
+ *
+ * @devlink: devlink
+ * @resource_id: resource id
+ * @ops: size callbacks
+ * @priv: priv of @ops
+ *
+ * A new size of a runtime resource takes effect immediately: @ops->size_set
+ * is called with a size that fits the size parameters of the resource, and
+ * must either apply it, or fail with nothing changed. The driver owns the
+ * size, @ops->size_get reports it. Both callbacks are called with the instance
+ * lock held. The resource must have no parent and no children.
+ */
+void devl_resource_runtime_register(struct devlink *devlink, u64 resource_id,
+				    const struct devlink_resource_ops *ops,
+				    void *priv)
+{
+	__devl_resource_runtime_register(devlink, &devlink->resource_list,
+					 resource_id, ops, priv);
+}
+EXPORT_SYMBOL_GPL(devl_resource_runtime_register);
+
+/**
+ * devl_port_resource_runtime_register - make the port resource size runtime
+ *					 configurable
+ *
+ * @devlink_port: devlink port
+ * @resource_id: resource id
+ * @ops: size callbacks
+ * @priv: priv of @ops
+ *
+ * Like devl_resource_runtime_register(), but for a port resource.
+ */
+void
+devl_port_resource_runtime_register(struct devlink_port *devlink_port,
+				    u64 resource_id,
+				    const struct devlink_resource_ops *ops,
+				    void *priv)
+{
+	__devl_resource_runtime_register(devlink_port->devlink,
+					 &devlink_port->resource_list,
+					 resource_id, ops, priv);
+}
+EXPORT_SYMBOL_GPL(devl_port_resource_runtime_register);
 
 /**
  * devl_port_resource_register - devlink port resource register
