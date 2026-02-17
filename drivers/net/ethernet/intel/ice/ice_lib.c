@@ -876,7 +876,8 @@ static int ice_vsi_get_qs(struct ice_vsi *vsi)
 		.scatter_count = ICE_MAX_SCATTER_TXQS,
 		.vsi_map = vsi->txq_map,
 		.vsi_map_offset = 0,
-		.mapping_mode = ICE_VSI_MAP_CONTIG
+		.mapping_mode = ICE_VSI_MAP_CONTIG,
+		.no_cut = vsi->type == ICE_VSI_VF,
 	};
 	struct ice_qs_cfg rx_qs_cfg = {
 		.qs_mutex = &pf->avail_q_mutex,
@@ -886,7 +887,8 @@ static int ice_vsi_get_qs(struct ice_vsi *vsi)
 		.scatter_count = ICE_MAX_SCATTER_RXQS,
 		.vsi_map = vsi->rxq_map,
 		.vsi_map_offset = 0,
-		.mapping_mode = ICE_VSI_MAP_CONTIG
+		.mapping_mode = ICE_VSI_MAP_CONTIG,
+		.no_cut = vsi->type == ICE_VSI_VF,
 	};
 	int ret;
 
@@ -1069,7 +1071,7 @@ static void ice_vsi_set_rss_params(struct ice_vsi *vsi)
 				      max_rss_size);
 		break;
 	case ICE_VSI_VF:
-		vsi->rss_size = ICE_MAX_QS_PER_VF_VCV1;
+		vsi->rss_size = ICE_MAX_QS_PER_VF;
 		break;
 	case ICE_VSI_LB:
 		break;
