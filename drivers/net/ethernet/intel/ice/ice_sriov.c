@@ -10,6 +10,7 @@
 #include "ice_flow.h"
 #include "ice_eswitch.h"
 #include "virt/allowlist.h"
+#include "virt/queues.h"
 #include "ice_flex_pipe.h"
 #include "ice_vf_vsi_vlan_ops.h"
 #include "ice_vlan.h"
@@ -141,6 +142,12 @@ void ice_free_vfs(struct ice_pf *pf)
 
 	while (test_and_set_bit(ICE_VF_DIS, pf->state))
 		usleep_range(1000, 2000);
+
+	/* unregister VF devlinks while their VF pci_devs still exist */
+	mutex_lock(&vfs->table_lock);
+	ice_for_each_vf(pf, bkt, vf)
+		ice_deinit_vf_devlink(vf);
+	mutex_unlock(&vfs->table_lock);
 
 	/* Disable IOV before freeing resources. This lets any VF drivers
 	 * running in the host get themselves cleaned up before we yank
@@ -501,6 +508,11 @@ static int ice_start_vfs(struct ice_pf *pf)
 	}
 
 	ice_flush(hw);
+
+	/* only now, so the teardown below has no VF devlink to unregister */
+	ice_for_each_vf(pf, bkt, vf)
+		ice_init_vf_devlink(vf);
+
 	return 0;
 
 teardown:
@@ -657,6 +669,15 @@ static void ice_sriov_post_vsi_rebuild(struct ice_vf *vf)
 	wr32(&vf->pf->hw, VFGEN_RSTAT(vf->vf_id), VIRTCHNL_VFR_VFACTIVE);
 }
 
+static struct ice_q_vector *ice_sriov_get_q_vector(struct ice_vsi *vsi,
+						   u16 vector_id)
+{
+	/* Subtract non queue vector from vector_id passed by VF
+	 * to get actual number of VSI queue vector array index
+	 */
+	return vsi->q_vectors[vector_id - ICE_NONQ_VECS_VF];
+}
+
 static const struct ice_vf_ops ice_sriov_vf_ops = {
 	.reset_type = ICE_VF_RESET,
 	.free = ice_sriov_free_vf,
@@ -667,6 +688,7 @@ static const struct ice_vf_ops ice_sriov_vf_ops = {
 	.clear_reset_trigger = ice_sriov_clear_reset_trigger,
 	.irq_close = NULL,
 	.post_vsi_rebuild = ice_sriov_post_vsi_rebuild,
+	.get_q_vector = ice_sriov_get_q_vector,
 };
 
 /**
@@ -967,6 +989,12 @@ int ice_sriov_set_msix_vec_count(struct pci_dev *vf_dev, int msix_vec_count)
 	if (msix_vec_count == vf->num_msix) {
 		ice_put_vf(vf);
 		return 0;
+	}
+
+	/* VSI rebuild takes one free range for all queues of the VF */
+	if ((vf->num_req_qs ?: queues) > ice_vf_max_contig_qs(vf, vsi)) {
+		ice_put_vf(vf);
+		return -ENOSPC;
 	}
 
 	prev_msix = vf->num_msix;

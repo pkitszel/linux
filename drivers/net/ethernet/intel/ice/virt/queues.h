@@ -7,7 +7,9 @@
 #include <linux/types.h>
 
 struct ice_vf;
+struct ice_vsi;
 
+int ice_vf_max_contig_qs(struct ice_vf *vf, struct ice_vsi *vsi);
 u16 ice_vc_get_max_frame_size(struct ice_vf *vf);
 int ice_vc_ena_qs_msg(struct ice_vf *vf, u8 *msg);
 int ice_vc_dis_qs_msg(struct ice_vf *vf, u8 *msg);
