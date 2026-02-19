@@ -6,6 +6,7 @@
 #include "ice.h"
 #include "devlink.h"
 #include "port.h"
+#include "resource.h"
 #include "ice_lib.h"
 #include "ice_fltr.h"
 
@@ -437,12 +438,14 @@ static const struct devlink_port_ops ice_devlink_vf_port_ops = {
  * ice_devlink_create_vf_port - Create a devlink port for this VF
  * @vf: the VF to create a port for
  *
- * Create and register a devlink_port for this VF.
+ * Create and register a devlink_port for this VF, with the VF resources.
+ * Takes the devlink instance lock of the PF.
  *
  * Return: zero on success or an error code on failure.
  */
 int ice_devlink_create_vf_port(struct ice_vf *vf)
 {
+	const struct devlink_port_ops *ops = NULL;
 	struct devlink_port_attrs attrs = {};
 	struct devlink_port *devlink_port;
 	struct devlink *devlink;
@@ -462,14 +465,21 @@ int ice_devlink_create_vf_port(struct ice_vf *vf)
 	attrs.flavour = DEVLINK_PORT_FLAVOUR_PCI_VF;
 	attrs.pci_vf.pf = pf->hw.pf_id;
 	attrs.pci_vf.vf = vf->vf_id;
+	if (ice_is_eswitch_mode_switchdev(pf))
+		ops = &ice_devlink_vf_port_ops;
+	else
+		attrs.type_optional = 1;
 
 	ice_devlink_set_switch_id(pf, &attrs.switch_id);
 
 	devlink_port_attrs_set(devlink_port, &attrs);
 	devlink = priv_to_devlink(pf);
 
-	err = devl_port_register_with_ops(devlink, devlink_port, vsi->idx,
-					  &ice_devlink_vf_port_ops);
+	devl_lock(devlink);
+	err = devl_port_register_with_ops(devlink, devlink_port, vsi->idx, ops);
+	if (!err)
+		ice_devl_vf_resources_register(vf);
+	devl_unlock(devlink);
 	if (err) {
 		dev_err(dev, "Failed to create devlink port for VF %d, error %d\n",
 			vf->vf_id, err);
@@ -484,11 +494,17 @@ int ice_devlink_create_vf_port(struct ice_vf *vf)
  * @vf: the VF to cleanup
  *
  * Unregisters the devlink_port structure associated with this VF.
+ * Takes the devlink instance lock of the PF.
  */
 void ice_devlink_destroy_vf_port(struct ice_vf *vf)
 {
+	struct devlink *devlink = priv_to_devlink(vf->pf);
+
+	devl_lock(devlink);
 	devl_rate_leaf_destroy(&vf->devlink_port);
+	devl_port_resources_unregister(&vf->devlink_port);
 	devl_port_unregister(&vf->devlink_port);
+	devl_unlock(devlink);
 }
 
 /**

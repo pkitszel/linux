@@ -340,7 +340,7 @@ static void ice_repr_rem_vf(struct ice_repr *repr)
 	ice_eswitch_decfg_vsi(repr->src_vsi, repr->parent_mac);
 	ice_pass_vf_tx_lldp(repr->src_vsi, true);
 	unregister_netdev(repr->netdev);
-	ice_devlink_destroy_vf_port(repr->vf);
+	devl_rate_leaf_destroy(&repr->vf->devlink_port);
 	ice_virtchnl_set_dflt_ops(repr->vf);
 }
 
@@ -411,14 +411,10 @@ static int ice_repr_add_vf(struct ice_repr *repr)
 	struct devlink *devlink;
 	int err;
 
-	err = ice_devlink_create_vf_port(vf);
-	if (err)
-		return err;
-
 	SET_NETDEV_DEVLINK_PORT(repr->netdev, &vf->devlink_port);
 	err = ice_repr_reg_netdev(repr->netdev, &ice_repr_vf_netdev_ops);
 	if (err)
-		goto err_netdev;
+		return err;
 
 	err = ice_drop_vf_tx_lldp(repr->src_vsi, true);
 	if (err)
@@ -439,8 +435,6 @@ err_cfg_vsi:
 	ice_pass_vf_tx_lldp(repr->src_vsi, true);
 err_drop_lldp:
 	unregister_netdev(repr->netdev);
-err_netdev:
-	ice_devlink_destroy_vf_port(vf);
 	return err;
 }
 

@@ -132,6 +132,16 @@ void ice_free_rss_lut_flr(struct ice_pf *pf)
 		ice_free_rss_lut_flr_locked(pf);
 }
 
+void ice_free_rss_lut_vf(struct ice_vf *vf)
+{
+	struct ice_pf *pf = vf->pf;
+
+	scoped_guard(ice_adapter_devl, pf->adapter) {
+		ice_devl_res_free(pf, ICE_RSS_LUT_GLOBAL, vf);
+		ice_devl_res_free(pf, ICE_RSS_LUT_PF, vf);
+	}
+}
+
 static int ice_devl_res_owned_idx(struct ice_pf *pf,
 				  enum ice_devl_resource_id res_id, void *owner)
 {
@@ -191,6 +201,20 @@ static u64 ice_rss_lut_pf_size_get(void *priv)
 	}
 }
 
+static u64 ice_rss_lut_vf_size_get(void *priv)
+{
+	struct ice_vf *vf = priv;
+	struct ice_pf *pf;
+
+	pf = vf->pf;
+	scoped_guard(ice_adapter_devl, pf->adapter) {
+		/* a reset restores it */
+		if (vf->rss_lut_user_size)
+			return vf->rss_lut_user_size;
+		return ice_lut_type_to_size(ice_rss_lut_type(pf, vf));
+	}
+}
+
 static int ice_rss_lut_user_resize(struct ice_vsi *vsi,
 				   enum ice_lut_type lut_type, u8 **user_lut,
 				   struct netlink_ext_ack *extack)
@@ -245,6 +269,17 @@ out:
 	return err;
 }
 
+static bool ice_vf_trim_req_qs(struct ice_vf *vf, enum ice_lut_type lut_type)
+{
+	u16 max_qs = ice_lut_type_to_qs_num(lut_type);
+
+	if ((vf->num_req_qs ?: vf->num_vf_qs) <= max_qs)
+		return false;
+
+	vf->num_req_qs = max_qs;
+	return true;
+}
+
 static int ice_change_rss_lut(struct ice_pf *pf, void *owner,
 			      enum ice_lut_type lut_type,
 			      struct netlink_ext_ack *extack)
@@ -252,6 +287,7 @@ static int ice_change_rss_lut(struct ice_pf *pf, void *owner,
 	struct ice_aq_get_set_rss_lut_params params = {};
 	struct ice_hw *hw = &pf->hw;
 	int err, lut_size, lut_id;
+	struct ice_vf *vf = NULL;
 	struct ice_vsi *vsi;
 	u8 *user_lut = NULL;
 	u16 rss_size;
@@ -268,7 +304,8 @@ static int ice_change_rss_lut(struct ice_pf *pf, void *owner,
 	if (pf == owner) {
 		vsi = ice_get_main_vsi(pf);
 	} else {
-		return -EOPNOTSUPP;
+		vf = owner;
+		vsi = ice_get_vf_vsi(vf);
 	}
 
 	lut_size = ice_lut_type_to_size(lut_type);
@@ -285,7 +322,7 @@ static int ice_change_rss_lut(struct ice_pf *pf, void *owner,
 	if (err)
 		goto out;
 	/* PF with RXHASH disabled keeps its LUT zeroed */
-	if (!vsi->netdev || vsi->netdev->features & NETIF_F_RXHASH) {
+	if (vf || !vsi->netdev || vsi->netdev->features & NETIF_F_RXHASH) {
 		if (user_lut)
 			memcpy(lut, user_lut, lut_size);
 		else
@@ -309,6 +346,10 @@ static int ice_change_rss_lut(struct ice_pf *pf, void *owner,
 	vsi->rss_table_size = lut_size;
 	vsi->rss_lut_type = lut_type;
 	vsi->rss_size = rss_size;
+	if (vf) {
+		ice_vf_trim_req_qs(vf, lut_type);
+		ice_schedule_vf_reset(vf);
+	}
 out:
 	mutex_unlock(&pf->rss_lut_lock);
 	devm_kfree(ice_pf_to_dev(pf), user_lut);
@@ -343,7 +384,12 @@ static int ice_rss_lut_set(struct ice_pf *pf, void *owner, u64 size,
 		new_type = ICE_LUT_PF;
 		break;
 	default:
-		NL_SET_ERR_MSG_MOD(extack, "RSS LUT size must be 512 or 2048");
+		if (owner == pf)
+			NL_SET_ERR_MSG_MOD(extack,
+					   "RSS LUT size must be 512 or 2048");
+		else
+			NL_SET_ERR_MSG_MOD(extack,
+					   "RSS LUT size must be 64, 512 or 2048");
 		return -EINVAL;
 	}
 
@@ -428,6 +474,24 @@ static int ice_rss_lut_pf_size_set(void *priv, u64 size,
 	rtnl_unlock();
 
 	return err;
+}
+
+static int ice_rss_lut_vf_size_set(void *priv, u64 size,
+				   struct netlink_ext_ack *extack)
+{
+	struct ice_vf *vf = priv;
+	struct ice_pf *pf;
+
+	pf = vf->pf;
+	scoped_guard(mutex, &vf->cfg_lock) {
+		if (!ice_vf_is_ready(vf))
+			return -EBUSY;
+
+		scoped_guard(ice_adapter_devl, pf->adapter)
+			return ice_rss_lut_user_set(pf, vf, size,
+						    &vf->rss_lut_user_size,
+						    extack);
+	}
 }
 
 /**
@@ -556,13 +620,16 @@ unlock:
  * @pf: the PF that was reset
  *
  * Wrapper of ice_rebuild_rss_lut_pf() that also tells the ethtool core when
- * the user RSS LUT was dropped. Must be called without rtnl held.
+ * the user RSS LUT was dropped, and makes the VF VSIs use their default LUTs.
+ * Must be called without rtnl held.
  *
  * Return: 0 on success, negative on error.
  */
 int ice_rebuild_rss_luts(struct ice_pf *pf)
 {
 	struct ice_vsi *vsi = ice_get_main_vsi(pf);
+	struct ice_vf *vf;
+	unsigned int bkt;
 	int err;
 
 	/* ethtool core sizes RSS buffers by rss_table_size under rtnl */
@@ -572,8 +639,24 @@ int ice_rebuild_rss_luts(struct ice_pf *pf)
 	    netif_is_rxfh_configured(vsi->netdev))
 		ethtool_rxfh_indir_lost(vsi->netdev);
 	rtnl_unlock();
+	if (err)
+		return err;
 
-	return err;
+	mutex_lock(&pf->vfs.table_lock);
+	ice_for_each_vf(pf, bkt, vf) {
+		mutex_lock(&vf->cfg_lock);
+		mutex_lock(&pf->rss_lut_lock);
+		vsi = ice_get_vf_vsi(vf);
+		if (vsi && vsi->rss_lut_type != ICE_LUT_VSI) {
+			vsi->rss_table_size = ice_lut_type_to_size(ICE_LUT_VSI);
+			vsi->rss_lut_type = ICE_LUT_VSI;
+		}
+		mutex_unlock(&pf->rss_lut_lock);
+		mutex_unlock(&vf->cfg_lock);
+	}
+	mutex_unlock(&pf->vfs.table_lock);
+
+	return 0;
 }
 
 /**
@@ -600,6 +683,39 @@ void ice_restore_rss_lut_pf(struct ice_pf *pf)
 		}
 	}
 	rtnl_unlock();
+}
+
+/**
+ * ice_restore_rss_lut_vf - restore the RSS LUT size set by the user
+ * @vf: the VF that was reset with its PF
+ *
+ * Must be called with cfg_lock of @vf held, after the VF VSI is rebuilt.
+ */
+void ice_restore_rss_lut_vf(struct ice_vf *vf)
+{
+	struct ice_pf *pf = vf->pf;
+	int err;
+
+	lockdep_assert_held(&vf->cfg_lock);
+	if (!vf->rss_lut_user_size)
+		return;
+
+	scoped_guard(ice_adapter_devl, pf->adapter) {
+		err = ice_rss_lut_set(pf, vf, vf->rss_lut_user_size, NULL);
+		if (!err) {
+			/* the ongoing reset tells the VF about the new LUT */
+			clear_bit(ICE_VF_STATE_NEEDS_RESET, vf->vf_states);
+			return;
+		}
+
+		dev_warn(ice_pf_to_dev(pf),
+			 "failed to restore RSS LUT size %u of VF %u, using the default: %d\n",
+			 vf->rss_lut_user_size, vf->vf_id, err);
+		vf->rss_lut_user_size = 0;
+	}
+
+	if (ice_vf_trim_req_qs(vf, ICE_LUT_VSI))
+		ice_schedule_vf_reset(vf);
 }
 
 static void ice_devl_hw_res_register(struct devlink *devlink, const char *name,
@@ -668,4 +784,29 @@ void ice_devl_pf_resources_register(struct ice_pf *pf)
 
 	devl_resource_runtime_register(devlink, ICE_RSS_LUT,
 				       &ice_rss_lut_pf_ops, pf);
+}
+
+static const struct devlink_resource_ops ice_rss_lut_vf_ops = {
+	.size_get = ice_rss_lut_vf_size_get,
+	.size_set = ice_rss_lut_vf_size_set,
+};
+
+void ice_devl_vf_resources_register(struct ice_vf *vf)
+{
+	struct devlink_port *devlink_port = &vf->devlink_port;
+	struct devlink_resource_size_params size_params;
+	int err;
+
+	devlink_resource_size_params_init(&size_params, ICE_LUT_VSI_SIZE,
+					  ICE_LUT_PF_SIZE, ICE_LUT_VSI_SIZE,
+					  DEVLINK_RESOURCE_UNIT_ENTRY);
+	err = devl_port_resource_register(devlink_port, "rss_lut",
+					  ICE_LUT_VSI_SIZE, ICE_RSS_LUT,
+					  ICE_TOP_RESOURCE, &size_params);
+	if (WARN_ONCE(err, "failed to register devlink resource rss_lut: %d\n",
+		      err))
+		return;
+
+	devl_port_resource_runtime_register(devlink_port, ICE_RSS_LUT,
+					    &ice_rss_lut_vf_ops, vf);
 }

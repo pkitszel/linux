@@ -40,6 +40,7 @@ enum ice_vf_states {
 	ICE_VF_STATE_DIS,
 	ICE_VF_STATE_MC_PROMISC,
 	ICE_VF_STATE_UC_PROMISC,
+	ICE_VF_STATE_NEEDS_RESET,	/* reset deferred to service task */
 	ICE_VF_STATES_NBITS
 };
 
@@ -191,6 +192,7 @@ struct ice_vf {
 	u16 num_mac;
 	u16 num_mac_lldp;
 	u16 num_vf_qs;			/* num of queue configured per VF */
+	u32 rss_lut_user_size;		/* set via devlink, 0 for default */
 	u8 vlan_strip_ena;		/* Outer and Inner VLAN strip enable */
 #define ICE_INNER_VLAN_STRIP_ENA	BIT(0)
 #define ICE_OUTER_VLAN_STRIP_ENA	BIT(1)
@@ -241,6 +243,12 @@ static inline u16 ice_vf_get_port_vlan_tpid(struct ice_vf *vf)
 static inline bool ice_vf_is_lldp_ena(struct ice_vf *vf)
 {
 	return vf->num_mac_lldp && vf->trusted;
+}
+
+static inline bool ice_vf_is_ready(struct ice_vf *vf)
+{
+	return test_bit(ICE_VF_STATE_INIT, vf->vf_states) &&
+	       !test_bit(ICE_VF_STATE_DIS, vf->vf_states);
 }
 
 /* VF Hash Table access functions
@@ -319,6 +327,7 @@ int
 ice_vf_clear_vsi_promisc(struct ice_vf *vf, struct ice_vsi *vsi, u8 promisc_m);
 int ice_reset_vf(struct ice_vf *vf, u32 flags);
 void ice_reset_all_vfs(struct ice_pf *pf);
+void ice_schedule_vf_reset(struct ice_vf *vf);
 struct ice_vsi *ice_get_vf_ctrl_vsi(struct ice_pf *pf, struct ice_vsi *vsi);
 void ice_vf_update_mac_lldp_num(struct ice_vf *vf, struct ice_vsi *vsi,
 				bool incr);
@@ -390,6 +399,10 @@ static inline int ice_reset_vf(struct ice_vf *vf, u32 flags)
 }
 
 static inline void ice_reset_all_vfs(struct ice_pf *pf)
+{
+}
+
+static inline void ice_schedule_vf_reset(struct ice_vf *vf)
 {
 }
 
