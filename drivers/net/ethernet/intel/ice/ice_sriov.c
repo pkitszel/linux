@@ -142,6 +142,12 @@ void ice_free_vfs(struct ice_pf *pf)
 	while (test_and_set_bit(ICE_VF_DIS, pf->state))
 		usleep_range(1000, 2000);
 
+	/* unregister VF devlinks while their VF pci_devs still exist */
+	mutex_lock(&vfs->table_lock);
+	ice_for_each_vf(pf, bkt, vf)
+		ice_deinit_vf_devlink(vf);
+	mutex_unlock(&vfs->table_lock);
+
 	/* Disable IOV before freeing resources. This lets any VF drivers
 	 * running in the host get themselves cleaned up before we yank
 	 * the carpet out from underneath their feet.
@@ -501,6 +507,11 @@ static int ice_start_vfs(struct ice_pf *pf)
 	}
 
 	ice_flush(hw);
+
+	/* only now, so the teardown below has no VF devlink to unregister */
+	ice_for_each_vf(pf, bkt, vf)
+		ice_init_vf_devlink(vf);
+
 	return 0;
 
 teardown:
@@ -657,6 +668,15 @@ static void ice_sriov_post_vsi_rebuild(struct ice_vf *vf)
 	wr32(&vf->pf->hw, VFGEN_RSTAT(vf->vf_id), VIRTCHNL_VFR_VFACTIVE);
 }
 
+static struct ice_q_vector *ice_sriov_get_q_vector(struct ice_vsi *vsi,
+						   u16 vector_id)
+{
+	/* Subtract non queue vector from vector_id passed by VF
+	 * to get actual number of VSI queue vector array index
+	 */
+	return vsi->q_vectors[vector_id - ICE_NONQ_VECS_VF];
+}
+
 static const struct ice_vf_ops ice_sriov_vf_ops = {
 	.reset_type = ICE_VF_RESET,
 	.free = ice_sriov_free_vf,
@@ -667,6 +687,7 @@ static const struct ice_vf_ops ice_sriov_vf_ops = {
 	.clear_reset_trigger = ice_sriov_clear_reset_trigger,
 	.irq_close = NULL,
 	.post_vsi_rebuild = ice_sriov_post_vsi_rebuild,
+	.get_q_vector = ice_sriov_get_q_vector,
 };
 
 /**
@@ -914,7 +935,7 @@ static void ice_sriov_remap_vectors(struct ice_pf *pf, u16 restricted_id)
 }
 
 /**
- * ice_sriov_set_msix_vec_count
+ * ice_sriov_set_msix_vec_count - set the MSI-X vector count of a VF
  * @vf_dev: pointer to pci_dev struct of VF device
  * @msix_vec_count: new value for MSI-X amount on this VF
  *
@@ -935,6 +956,7 @@ int ice_sriov_set_msix_vec_count(struct pci_dev *vf_dev, int msix_vec_count)
 	bool needs_rebuild = false;
 	struct ice_vsi *vsi;
 	struct ice_vf *vf;
+	int need_qs, max_qs;
 
 	if (!ice_get_num_vfs(pf))
 		return -ENOENT;
@@ -947,10 +969,6 @@ int ice_sriov_set_msix_vec_count(struct pci_dev *vf_dev, int msix_vec_count)
 		return -EINVAL;
 	/* add 1 MSI-X for OICR */
 	msix_vec_count += 1;
-
-	if (queues > min(ice_get_avail_txq_count(pf),
-			 ice_get_avail_rxq_count(pf)))
-		return -EINVAL;
 
 	if (msix_vec_count < ICE_MIN_INTR_PER_VF)
 		return -EINVAL;
@@ -973,6 +991,23 @@ int ice_sriov_set_msix_vec_count(struct pci_dev *vf_dev, int msix_vec_count)
 		mutex_unlock(&vf->cfg_lock);
 		ice_put_vf(vf);
 		return 0;
+	}
+
+	max_qs = ice_vf_max_contig_qs(vf, vsi);
+	if (max_qs < 0) {
+		mutex_unlock(&vf->cfg_lock);
+		ice_put_vf(vf);
+		return max_qs;
+	}
+
+	need_qs = queues;
+	if (vf->num_req_qs)
+		need_qs = vf->num_req_qs;
+	/* VSI rebuild takes one free range for all queues of the VF */
+	if (need_qs > max_qs) {
+		mutex_unlock(&vf->cfg_lock);
+		ice_put_vf(vf);
+		return -ENOSPC;
 	}
 
 	prev_msix = vf->num_msix;
