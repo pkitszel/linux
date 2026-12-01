@@ -882,8 +882,15 @@ static int ice_vsi_get_qs(struct ice_vsi *vsi)
 	vsi->tx_mapping_mode = tx_qs_cfg.mapping_mode;
 
 	ret = __ice_vsi_get_qs(&rx_qs_cfg);
-	if (ret)
+	if (ret) {
+		mutex_lock(&pf->avail_q_mutex);
+		for (int i = 0; i < tx_qs_cfg.q_count; i++) {
+			clear_bit(vsi->txq_map[i], pf->avail_txqs);
+			vsi->txq_map[i] = ICE_INVAL_Q_INDEX;
+		}
+		mutex_unlock(&pf->avail_q_mutex);
 		return ret;
+	}
 	vsi->rx_mapping_mode = rx_qs_cfg.mapping_mode;
 
 	return 0;
