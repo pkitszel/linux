@@ -5,9 +5,13 @@
  */
 
 #include <linux/device.h>
+#include <linux/sizes.h>
 #include <net/genetlink.h>
 #include <net/sock.h>
 #include "devl_internal.h"
+
+/* room for the handles of up to 256 nested instances, ~48 B each */
+#define DEVLINK_NL_DEV_MSG_SIZE	(SKB_WITH_OVERHEAD(SZ_16K) - NLMSG_HDRLEN)
 
 struct devlink_info_req {
 	struct sk_buff *msg;
@@ -207,7 +211,7 @@ static void devlink_notify(struct devlink *devlink, enum devlink_command cmd)
 	if (!devlink_nl_notify_need(devlink))
 		return;
 
-	msg = nlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
+	msg = nlmsg_new(DEVLINK_NL_DEV_MSG_SIZE, GFP_KERNEL);
 	if (!msg)
 		return;
 
@@ -226,7 +230,7 @@ int devlink_nl_get_doit(struct sk_buff *skb, struct genl_info *info)
 	struct sk_buff *msg;
 	int err;
 
-	msg = nlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
+	msg = nlmsg_new(DEVLINK_NL_DEV_MSG_SIZE, GFP_KERNEL);
 	if (!msg)
 		return -ENOMEM;
 
