@@ -58,7 +58,8 @@ static int __ice_vsi_get_qs_sc(struct ice_qs_cfg *qs_cfg)
 	return 0;
 err_scatter:
 	for (index = 0; index < i; index++) {
-		clear_bit(qs_cfg->vsi_map[index], qs_cfg->pf_map);
+		clear_bit(qs_cfg->vsi_map[index + qs_cfg->vsi_map_offset],
+			  qs_cfg->pf_map);
 		qs_cfg->vsi_map[index + qs_cfg->vsi_map_offset] = 0;
 	}
 	mutex_unlock(qs_cfg->qs_mutex);
