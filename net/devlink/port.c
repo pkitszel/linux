@@ -970,6 +970,8 @@ static void devlink_port_type_warn(struct work_struct *work)
 
 static bool devlink_port_type_should_warn(struct devlink_port *devlink_port)
 {
+	if (devlink_port->attrs.type_optional)
+		return false;
 	/* Ignore CPU and DSA flavours. */
 	return devlink_port->attrs.flavour != DEVLINK_PORT_FLAVOUR_CPU &&
 	       devlink_port->attrs.flavour != DEVLINK_PORT_FLAVOUR_DSA &&
